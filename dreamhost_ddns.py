@@ -41,7 +41,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 DEFAULT_BASE_URL = "https://api.dreamhost.com/v1"
 DEFAULT_IPV4_URLS = ("https://api.ipify.org", "https://ipv4.icanhazip.com")
@@ -67,6 +67,21 @@ _NAME_RE = re.compile(r"^[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?$")
 
 log = logging.getLogger("dreamhost_ddns")
 USER_AGENT = f"dreamhost-ddns-api/{__version__}"
+
+
+def log_change(msg: str, *args: Any) -> None:
+    """INFO line about a record that was (or, in a dry run, would be) added, updated or removed.
+
+    Shown by default and with --changes; hidden by -q.
+    """
+    log.info(msg, *args, extra={"change": True})
+
+
+class _OutputFilter(logging.Filter):
+    """For --changes: keep WARNING and above, plus INFO lines marked as changes."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= logging.WARNING or getattr(record, "change", False)
 
 
 class ConfigError(Exception):
@@ -608,12 +623,12 @@ def execute_plans(client: DreamHostClient, zone: str, plans: List[NamePlan], *,
         names = ", ".join(p.label for _, p in creates)
         if dry_run:
             for _, p in creates:
-                log.info("%s: [dry-run] would add %s", p.label, p.new_ip)
+                log_change("%s: [dry-run] would add %s", p.label, p.new_ip)
         else:
             try:
                 client.add_records(zone, [(p.rel, p.rtype, p.new_ip) for _, p in creates])
                 for _, p in creates:
-                    log.info("%s: added %s", p.label, p.new_ip)
+                    log_change("%s: added %s", p.label, p.new_ip)
             except DDNSError as exc:
                 log.error("Creating %d record(s) failed (%s): %s", len(creates), names, exc)
                 for i, _ in creates:
@@ -625,11 +640,11 @@ def execute_plans(client: DreamHostClient, zone: str, plans: List[NamePlan], *,
             continue
         old_ip = _ip_text(p.target)
         if dry_run:
-            log.info("%s: [dry-run] would update %s -> %s", p.label, old_ip, p.new_ip)
+            log_change("%s: [dry-run] would update %s -> %s", p.label, old_ip, p.new_ip)
             continue
         try:
             client.update_record(zone, p.target, p.new_ip)
-            log.info("%s: updated %s -> %s", p.label, old_ip, p.new_ip)
+            log_change("%s: updated %s -> %s", p.label, old_ip, p.new_ip)
         except DDNSError as exc:
             log.error("%s: update %s -> %s failed: %s", p.label, old_ip, p.new_ip, exc)
             mark(i, "failed")
@@ -643,11 +658,11 @@ def execute_plans(client: DreamHostClient, zone: str, plans: List[NamePlan], *,
                             p.label, old_ip)
                 continue
             if dry_run:
-                log.info("%s: [dry-run] would remove old %s", p.label, old_ip)
+                log_change("%s: [dry-run] would remove old %s", p.label, old_ip)
                 continue
             try:
                 client.delete_record(zone, old)
-                log.info("%s: removed old %s", p.label, old_ip)
+                log_change("%s: removed old %s", p.label, old_ip)
             except DDNSError as exc:
                 log.error("%s: removing old %s failed: %s", p.label, old_ip, exc)
                 mark(i, "failed")
@@ -752,16 +767,37 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-c", "--config", help="INI config file (mode 600 recommended)")
     parser.add_argument("-n", "--dry-run", action="store_true",
                         help="show what would change without writing to DreamHost")
-    parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+    output.add_argument("-q", "--quiet", action="store_true",
+                        help="only warnings and errors (silent on success, recommended for cron)")
+    output.add_argument("--changes", action="store_true",
+                        help="only warnings, errors, and a line for each record that was "
+                             "added, updated or removed (including dry-run)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s",
-                        datefmt="%Y-%m-%d %H:%M:%S", stream=sys.stdout)
+    if args.verbose:
+        level = logging.DEBUG
+    elif args.quiet:
+        level = logging.WARNING
+    else:
+        level = logging.INFO  # --changes starts here and filters out plain INFO lines
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s",
+                                           datefmt="%Y-%m-%d %H:%M:%S"))
+    if args.changes:
+        handler.addFilter(_OutputFilter())
+    # Configure this module's logger directly (not the root logger), so repeated calls in one
+    # process replace the handler instead of stacking them.
+    for old in list(log.handlers):
+        log.removeHandler(old)
+        old.close()
+    log.addHandler(handler)
+    log.setLevel(level)
     try:
         cfg = load_config(args.config)
         return run(cfg, dry_run=args.dry_run)

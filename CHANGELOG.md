@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 - 2026-12-08
+
+- New `-q` / `--quiet`: print only warnings and errors, so cron or OMV output email stays silent on successful runs.
+- New `--changes`: like quiet, but also prints an INFO line when a record is added, updated or removed (including the
+  "would ..." lines in a dry run). No "up to date" lines.
+- `-v`, `-q` and `--changes` are mutually exclusive. Default output and exit codes are unchanged.
+
 ## 0.1.0 - 2026-12-08
 
 - First release. Dynamic DNS updater for DreamHost's new `/v1` DNS API (replaces scripts built on the retired legacy

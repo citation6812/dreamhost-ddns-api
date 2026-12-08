@@ -462,3 +462,154 @@ def test_one_failed_put_others_succeed(fake, caplog):
     assert rc == 3  # h1 created, h0 update failed
     assert fake.values("example.com", "h1", "A") == [V4]
     assert "h0.example.com A: update" in caplog.text
+
+
+# --- output options: -q / --quiet and --changes ------------------------------------
+
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+@pytest.fixture
+def ip_server():
+    """Local plain-text IP lookup service, so CLI tests never reach the internet."""
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            data = V4.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01},
+                              daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/ip"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture(autouse=False)
+def no_task_wait(monkeypatch):
+    monkeypatch.setattr(dd.DreamHostClient, "wait_for_task", lambda self, result, what: None)
+
+
+def cli_config(tmp_path, fake, ip_server, records="home.example.com", zone="example.com",
+               **extra):
+    path = tmp_path / "cli.ini"
+    lines = ["[dreamhost]", f"api_key = {API_KEY}", f"records = {records}", f"zone = {zone}",
+             f"base_url = {fake.url}", f"ip_lookup_url = {ip_server}"]
+    lines += [f"{k} = {v}" for k, v in extra.items()]
+    path.write_text("\n".join(lines) + "\n")
+    path.chmod(0o600)
+    return str(path)
+
+
+def messages(text):
+    """Strip the timestamp and level prefix from each output line."""
+    return [line.split(" ", 3)[3] for line in text.splitlines() if line.strip()]
+
+
+def test_quiet_is_silent_when_up_to_date(fake, ip_server, tmp_path, capsys):
+    fake.add("example.com", "home", "A", V4)
+    cfg = cli_config(tmp_path, fake, ip_server)
+    assert dd.main(["-c", cfg]) == 0
+    assert "up to date" in capsys.readouterr().out
+    assert dd.main(["-c", cfg, "-q"]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_quiet_is_silent_on_update_and_create(fake, ip_server, tmp_path, capsys, no_task_wait):
+    fake.add("example.com", "home", "A", OLD_V4)
+    cfg = cli_config(tmp_path, fake, ip_server, records="home.example.com, new.example.com")
+    assert dd.main(["-c", cfg, "--quiet"]) == 0
+    assert capsys.readouterr().out == ""
+    assert fake.writes() == ["POST", "PUT"]
+
+
+def test_changes_shows_update_and_create_but_not_up_to_date(fake, ip_server, tmp_path, capsys,
+                                                            no_task_wait):
+    fake.add("example.com", "home", "A", OLD_V4)
+    fake.add("example.com", "same", "A", V4)
+    cfg = cli_config(tmp_path, fake, ip_server,
+                     records="home.example.com, same.example.com, new.example.com")
+    assert dd.main(["-c", cfg, "--changes"]) == 0
+    out = capsys.readouterr().out
+    lines = messages(out)
+    assert f"home.example.com A: updated {OLD_V4} -> {V4}" in lines
+    assert f"new.example.com A: added {V4}" in lines
+    assert "up to date" not in out
+    assert all(" INFO " in line for line in out.splitlines())
+
+
+def test_changes_is_silent_when_up_to_date(fake, ip_server, tmp_path, capsys):
+    fake.add("example.com", "home", "A", V4)
+    cfg = cli_config(tmp_path, fake, ip_server)
+    assert dd.main(["-c", cfg, "--changes"]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_changes_dry_run_would_lines(fake, ip_server, tmp_path, capsys):
+    fake.add("example.com", "home", "A", OLD_V4)
+    cfg = cli_config(tmp_path, fake, ip_server, records="home.example.com, new.example.com")
+    assert dd.main(["-c", cfg, "-n", "--changes"]) == 0
+    lines = messages(capsys.readouterr().out)
+    assert f"home.example.com A: [dry-run] would update {OLD_V4} -> {V4}" in lines
+    assert f"new.example.com A: [dry-run] would add {V4}" in lines
+    assert fake.writes() == []
+    assert dd.main(["-c", cfg, "-n", "-q"]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_changes_dry_run_prune_remove(fake, ip_server, tmp_path, capsys):
+    fake.add("example.com", "home", "A", V4)
+    fake.add("example.com", "home", "A", OLD_V4)
+    cfg = cli_config(tmp_path, fake, ip_server, prune_duplicates="yes")
+    assert dd.main(["-c", cfg, "-n", "--changes"]) == 0
+    assert messages(capsys.readouterr().out) == [
+        f"home.example.com A: [dry-run] would remove old {OLD_V4}"]
+
+
+@pytest.mark.parametrize("flag", ["-q", "--changes"])
+def test_quiet_and_changes_still_show_warnings_and_errors(fake, ip_server, tmp_path, capsys,
+                                                         flag):
+    fake.add("example.com", "home", "A", OLD_V4)
+    fake.add("example.com", "home", "A", "9.9.9.9")
+    cfg = cli_config(tmp_path, fake, ip_server)
+    assert dd.main(["-c", cfg, flag]) == 4
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "found 2 A records" in out
+
+
+@pytest.mark.parametrize("flag", ["-q", "--changes"])
+def test_quiet_and_changes_still_show_config_error(tmp_path, capsys, flag):
+    assert dd.main(["--config", str(tmp_path / "missing.ini"), flag]) == 1
+    assert "ERROR Configuration error" in capsys.readouterr().out
+
+
+def test_verbose_shows_debug(fake, ip_server, tmp_path, capsys):
+    fake.add("example.com", "home", "A", V4)
+    cfg = cli_config(tmp_path, fake, ip_server)
+    assert dd.main(["-c", cfg, "-v"]) == 0
+    assert "DEBUG DreamHost API calls this run" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("combo", [["-q", "--changes"], ["-q", "-v"], ["--changes", "-v"]])
+def test_output_options_are_mutually_exclusive(combo):
+    with pytest.raises(SystemExit) as exc:
+        dd.build_parser().parse_args(combo)
+    assert exc.value.code == 2
+
+
+def test_repeated_cli_runs_do_not_duplicate_output(fake, ip_server, tmp_path, capsys):
+    fake.add("example.com", "home", "A", V4)
+    cfg = cli_config(tmp_path, fake, ip_server)
+    dd.main(["-c", cfg])
+    capsys.readouterr()
+    dd.main(["-c", cfg])
+    assert len(capsys.readouterr().out.splitlines()) == 1

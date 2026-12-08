@@ -76,8 +76,16 @@ python3 dreamhost_ddns.py --config ~/.config/dreamhost-ddns.ini --dry-run   # sh
 python3 dreamhost_ddns.py --config ~/.config/dreamhost-ddns.ini
 ```
 
-(Or `dreamhost-ddns --config ...` if installed with pip.) `-v` / `--verbose` adds debug logging, including the number of
-DreamHost API calls made.
+(Or `dreamhost-ddns --config ...` if installed with pip.)
+
+| Option | Output |
+| --- | --- |
+| (none) | All INFO lines, including "up to date" and changes, plus warnings and errors. |
+| `-v`, `--verbose` | Adds debug logging, including the public IP found and the number of DreamHost API calls made. |
+| `-q`, `--quiet` | Only warnings and errors. Silent on success, even when a record is updated. |
+| `--changes` | Warnings and errors, plus one INFO line for each record that was added, updated or removed. No "up to date" lines. In a dry run, the "would add / update / remove" lines count as changes. |
+
+`-v`, `-q` and `--changes` cannot be combined.
 
 ### Cron
 
@@ -85,6 +93,13 @@ Every 5 minutes, appending to a log:
 
 ```cron
 */5 * * * * python3 /home/user/dreamhost_ddns.py --config /home/user/.config/dreamhost-ddns.ini >> /home/user/dreamhost-ddns.log 2>&1
+```
+
+If cron (or an OMV Scheduled Task) emails the job's output, add `-q` so you only get mail when something needs
+attention. Use `--changes` instead if you also want an email when a record is updated:
+
+```cron
+*/5 * * * * python3 /home/user/dreamhost_ddns.py --config /home/user/.config/dreamhost-ddns.ini -q
 ```
 
 When nothing changed, a run makes one IP lookup and one DreamHost list call (a GET) per record, and no writes. DreamHost
