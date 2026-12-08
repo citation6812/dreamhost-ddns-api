@@ -130,7 +130,7 @@ Writes carry an `Idempotency-Key` header (reused on retries). 429/500/502/503/50
 
 ## Development
 
-Written with AI assistance (Grok Bot); maintained by Christopher Ryman.
+Written with AI assistance (Grok Bot); reviewed, tested against the live DreamHost API, and maintained by Christopher Ryman.
 
 ```bash
 git clone https://github.com/citation6812/dreamhost-ddns-api && cd dreamhost-ddns-api
