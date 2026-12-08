@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+# build artifacts (rebuildable)
+/dist/
+/build/
+
+# never commit a real config with an API key
+/dreamhost-ddns.ini
+*.local.ini

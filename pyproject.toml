@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dreamhost-ddns-api"
+version = "0.1.0"
+description = "Dynamic DNS updater for DreamHost's new /v1 DNS API (replaces scripts built on the retired legacy API)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Christopher Ryman" }]
+requires-python = ">=3.9"
+keywords = ["ddns", "dynamic-dns", "dreamhost", "dns", "dyndns"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Internet :: Name Service (DNS)",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/citation6812/dreamhost-ddns-api"
+Issues = "https://github.com/citation6812/dreamhost-ddns-api/issues"
+"DreamHost API" = "https://developers.dreamhost.com/"
+
+[project.scripts]
+dreamhost-ddns = "dreamhost_ddns:main"
+
+[tool.setuptools]
+py-modules = ["dreamhost_ddns"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

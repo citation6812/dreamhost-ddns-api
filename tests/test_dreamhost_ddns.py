@@ -1,0 +1,252 @@
+import logging
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import dreamhost_ddns as dd  # noqa: E402
+from conftest import API_KEY  # noqa: E402
+
+V4 = "8.8.4.4"
+OLD_V4 = "1.1.1.1"
+V6 = "2606:4700:4700::1111"
+
+
+def make_cfg(fake, records="home.example.com", **kw):
+    cfg = dd.Config()
+    cfg.api_key = API_KEY
+    cfg.records = dd._split_list(records)
+    cfg.base_url = fake.url
+    for k, v in kw.items():
+        setattr(cfg, k, v)
+    return cfg
+
+
+def fake_lookup(mapping):
+    def lookup(version, urls):
+        value = mapping.get(version)
+        if isinstance(value, Exception):
+            raise value
+        return value
+    return lookup
+
+
+def client_for(fake, sleeps):
+    return dd.DreamHostClient(API_KEY, fake.url, sleep=sleeps.append)
+
+
+def test_no_change_makes_no_writes(fake):
+    fake.add("example.com", "home", "A", V4)
+    sleeps = []
+    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, sleeps),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.writes() == []
+    assert [m for m, _ in fake.requests] == ["GET"]
+
+
+def test_changed_ip_adds_then_removes_old(fake):
+    fake.add("example.com", "home", "A", OLD_V4)
+    sleeps = []
+    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, sleeps),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.writes() == ["POST", "DELETE"]  # new one first: no gap
+    assert fake.values("example.com", "home", "A") == [V4]
+
+
+def test_missing_record_is_created(fake):
+    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.values("example.com", "home", "A") == [V4]
+
+
+def test_new_already_present_only_removes_stale(fake):
+    fake.add("example.com", "home", "A", OLD_V4)
+    fake.add("example.com", "home", "A", V4)
+    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.writes() == ["DELETE"]
+    assert fake.values("example.com", "home", "A") == [V4]
+
+
+def test_dry_run_changes_nothing(fake, caplog):
+    fake.add("example.com", "home", "A", OLD_V4)
+    with caplog.at_level(logging.INFO):
+        rc = dd.run(make_cfg(fake, zone="example.com"), dry_run=True,
+                    client=client_for(fake, []), ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.writes() == []
+    assert fake.values("example.com", "home", "A") == [OLD_V4]
+    assert "[dry-run] would add" in caplog.text
+
+
+def test_zone_autodetect_and_subdomain(fake):
+    rc = dd.run(make_cfg(fake, records="a.b.example.com"), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.values("example.com", "a.b", "A") == [V4]
+
+
+def test_apex_record(fake):
+    fake.add("example.com", "@", "A", OLD_V4)
+    rc = dd.run(make_cfg(fake, records="example.com"), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.values("example.com", "@", "A") == [V4]
+
+
+def test_multiple_records(fake):
+    fake.add("example.com", "home", "A", V4)
+    rc = dd.run(make_cfg(fake, records="home.example.com, vpn.example.com", zone="example.com"),
+                client=client_for(fake, []), ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.writes() == ["POST"]
+    assert fake.values("example.com", "vpn", "A") == [V4]
+
+
+def test_ipv6_aaaa(fake):
+    fake.add("example.com", "home", "A", V4)
+    rc = dd.run(make_cfg(fake, zone="example.com", ipv6=True), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4, 6: V6}))
+    assert rc == 0
+    assert fake.values("example.com", "home", "AAAA") == [V6]
+
+
+def test_ipv6_lookup_failure_is_partial(fake):
+    rc = dd.run(make_cfg(fake, zone="example.com", ipv6=True), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4, 6: dd.DDNSError("no ipv6")}))
+    assert rc == 3
+    assert fake.values("example.com", "home", "A") == [V4]
+
+
+def test_task_polling_schedule(fake):
+    fake.task_polls_needed = 2
+    sleeps = []
+    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, sleeps),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert sleeps == [30.0, 60.0, 60.0]
+
+
+def test_failed_task_is_error(fake):
+    fake.final_task_status = "failure"
+    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 2
+
+
+def test_bad_api_key_and_no_key_leak(fake, caplog):
+    cfg = make_cfg(fake, zone="example.com")
+    cfg.api_key = "wrong-secret-key"
+    with caplog.at_level(logging.DEBUG):
+        rc = dd.run(cfg, client=dd.DreamHostClient("wrong-secret-key", fake.url),
+                    ip_lookup=fake_lookup({4: V4}))
+    assert rc == 2
+    assert "401" in caplog.text
+    assert "wrong-secret-key" not in caplog.text
+    assert "wrong-secret-key" not in repr(cfg)
+
+
+def test_protected_old_record_left_alone(fake):
+    fake.add("example.com", "home", "A", OLD_V4, protected=True)
+    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.values("example.com", "home", "A") == sorted([OLD_V4, V4])
+
+
+# --- public IP lookup -------------------------------------------------------------
+
+def fake_http(responses):
+    calls = []
+
+    def requester(method, url, **kw):
+        calls.append(url)
+        status, body = responses[url]
+        if isinstance(body, Exception):
+            raise body
+        return status, {}, body.encode()
+    requester.calls = calls
+    return requester
+
+
+def test_lookup_falls_back():
+    req = fake_http({"https://a": (503, "down"), "https://b": (200, f" {V4}\n")})
+    assert dd.get_public_ip(4, ["https://a", "https://b"], requester=req) == V4
+    assert req.calls == ["https://a", "https://b"]
+
+
+def test_lookup_rejects_wrong_family_and_private():
+    req = fake_http({"https://a": (200, "2001:db8::1"), "https://b": (200, "192.168.1.5")})
+    with pytest.raises(dd.DDNSError):
+        dd.get_public_ip(4, ["https://a", "https://b"], requester=req)
+
+
+def test_lookup_network_error():
+    req = fake_http({"https://a": (0, OSError("no route"))})
+    with pytest.raises(dd.DDNSError):
+        dd.get_public_ip(6, ["https://a"], requester=req)
+
+
+# --- config -----------------------------------------------------------------------
+
+def write_ini(tmp_path, text, mode=0o600):
+    p = tmp_path / "ddns.ini"
+    p.write_text(text)
+    os.chmod(p, mode)
+    return str(p)
+
+
+def test_config_file(tmp_path):
+    path = write_ini(tmp_path, """
+[dreamhost]
+api_key = "abc"
+records = Home.example.com., vpn.example.com
+zone = example.com
+ipv6 = yes
+""")
+    cfg = dd.load_config(path, env={})
+    assert cfg.api_key == "abc"
+    assert cfg.records == ["home.example.com", "vpn.example.com"]
+    assert cfg.zone == "example.com"
+    assert cfg.ipv6 is True
+
+
+def test_env_overrides_file_but_generic_key_ignored(tmp_path):
+    path = write_ini(tmp_path, "[dreamhost]\napi_key = fromfile\nrecords = a.example.com\n")
+    cfg = dd.load_config(path, env={"DREAMHOST_DDNS_API_KEY": "fromenv",
+                                    "DREAMHOST_API_KEY": "should-not-be-used"})
+    assert cfg.api_key == "fromenv"
+    cfg = dd.load_config(path, env={"DREAMHOST_API_KEY": "should-not-be-used"})
+    assert cfg.api_key == "fromfile"
+
+
+def test_missing_key_or_records(tmp_path):
+    with pytest.raises(dd.ConfigError):
+        dd.load_config(write_ini(tmp_path, "[dreamhost]\nrecords = a.example.com\n"), env={})
+    with pytest.raises(dd.ConfigError):
+        dd.load_config(write_ini(tmp_path, "[dreamhost]\napi_key = x\n"), env={})
+    with pytest.raises(dd.ConfigError):
+        dd.load_config(str(tmp_path / "nope.ini"), env={})
+
+
+def test_loose_permissions_warn(tmp_path, caplog):
+    path = write_ini(tmp_path, "[dreamhost]\napi_key = x\nrecords = a.example.com\n", 0o644)
+    with caplog.at_level(logging.WARNING):
+        dd.load_config(path, env={})
+    assert "chmod 600" in caplog.text
+
+
+def test_base_url_rules():
+    assert dd.normalize_base_url("https://api.dreamhost.com/") == dd.DEFAULT_BASE_URL
+    assert dd.normalize_base_url(None) == dd.DEFAULT_BASE_URL
+    with pytest.raises(dd.ConfigError):
+        dd.normalize_base_url("http://api.dreamhost.com/v1")
+
+
+def test_cli_config_error_exit_code(tmp_path, capsys):
+    assert dd.main(["--config", str(tmp_path / "missing.ini")]) == 1
