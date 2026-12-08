@@ -142,6 +142,10 @@ python -m pytest
 The tests never touch the network: they run against a small fake of the DreamHost API on a local port
 (`tests/conftest.py`), and the IP lookups are mocked.
 
+## Disclaimer
+
+This is an independent project. It is not affiliated with, endorsed by, or supported by DreamHost. Use it at your own risk. It changes live DNS records, and a mistake or an API change on DreamHost's side could break your DNS. Test with a throwaway record first and keep a copy of your DNS settings. The software is provided "as is", without warranty of any kind, and the authors are not liable for any damage, downtime, or loss arising from its use. See [LICENSE](LICENSE) for the full terms.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
