@@ -13,6 +13,12 @@ machine and run it from cron. It can also be installed with `pip`, which adds a 
 
 > Unofficial. Not affiliated with or endorsed by DreamHost.
 
+## Requirements
+
+- **Python 3.10 or newer**, and nothing else: only the Python standard library.
+- No `curl`, no third-party packages, no other tools. (The install example below uses `curl` only to download the file;
+  any download method works.)
+
 ## What you need
 
 A **new** DreamHost API key (legacy keys don't work). In the DreamHost panel go to *API Keys*, create a key and give the
@@ -52,7 +58,7 @@ chmod 600 ~/.config/dreamhost-ddns.ini
 | --- | --- | --- |
 | `api_key` | yes | New-style DreamHost API key (sent as `Authorization: Bearer ...`). |
 | `records` | yes | Full record name(s) to keep updated, comma-separated, e.g. `home.example.com, vpn.example.com`. |
-| `zone` | no | The DreamHost zone holding the record(s). If omitted, it is found automatically. |
+| `zone` | for 2+ records | The DreamHost zone holding the record(s). **Required** when `records` lists two or more names. With a single name it is optional and found automatically. Every name must be in the zone. |
 | `ipv6` | no | `yes` to also keep an AAAA record updated with your public IPv6 address (default `no`). |
 | `ip_lookup_url` | no | Your own IPv4 lookup service (plain-text IP). Defaults: `https://api.ipify.org`, then `https://ipv4.icanhazip.com`. |
 | `ipv6_lookup_url` | no | Same for IPv6. Defaults: `https://api6.ipify.org`, then `https://ipv6.icanhazip.com`. |
@@ -103,14 +109,38 @@ Log lines look like:
 
 The API key is never logged.
 
+## Multiple names
+
+List several names in `records`, comma-separated, and set `zone` (required for two or more names):
+
+```ini
+[dreamhost]
+api_key = "<your new DreamHost API key>"
+zone = example.com
+records = caddy1.example.com, caddy2.example.com, caddy3.example.com
+```
+
+All names must be in that one zone. Names in different zones need separate runs.
+
+DreamHost API calls per run (not counting task polling; each write's task is checked after 30 s, then every 60 s, and
+DreamHost tasks took about 1.5 to 3.5 minutes in our live tests):
+
+| Situation | 10 names |
+| --- | --- |
+| No change | 1 call (the list) |
+| IP changed, all 10 names already have a record | 1 list + 10 PUTs (one per name) + polling per PUT |
+| IP changed, all 10 names missing | 1 list + 1 batched POST + polling for that one task (batched create not yet live-tested) |
+
 ## How it works
 
 For each record (and for AAAA too if `ipv6 = yes`):
 
 1. **Public IP.** The lookup URL (or the defaults) is tried in order; the answer must be a public address of the right
    family.
-2. **List.** `GET /v1/dns/{zone}?name=<relative name>&type=A`. Without `zone`, each parent of the name is tried, most
-   specific first, until DreamHost answers 200 instead of 404 "domain not found".
+2. **List (once per run).** With `zone` set, one `GET /v1/dns/{zone}?type=A` (or `type=A,AAAA` if `ipv6 = yes`) lists
+   the zone's A/AAAA records, and each configured name is matched locally. DreamHost's docs don't describe pagination
+   for the DNS list, so one call gets everything. Without `zone` (single name only), each parent of the name is tried,
+   most specific first, until DreamHost answers 200 instead of 404 "domain not found".
 3. **Compare.** If the current IP is already in the record and there are no other A records at that name, nothing is
    written.
 4. **Update.** Otherwise, if an old A/AAAA record exists at that name, it is replaced in place with one
@@ -124,6 +154,13 @@ For each record (and for AAAA too if `ipv6 = yes`):
    If there is no record of that type yet, it is created with `POST /v1/dns/{zone}` and
    `{"records":[{"name":"home","type":"A","fields":{"ip":"<new ip>"}}]}`. Either way the script waits for DreamHost's
    task (`GET /v1/tasks/{taskId}`: first check after 30 s, then every 60 s).
+
+   **Several names:** all missing names are created with **one** POST, because the create endpoint takes a list:
+   `"records": [ ... ]`, "between 1 and 38 records per request, with no more than 30 records of the same type". That
+   batch returns one task, which is polled once. The update (PUT) endpoint takes a single `currentRecord` /
+   `newRecord` pair, so updates are still one PUT per name, each with its own task. Batched creates are **not yet
+   live-tested**. A skipped name (duplicates) or a failed name doesn't stop the others; if a batch create fails, the
+   error log lists the names in that batch.
 
 5. **Several records at one name.** If the name has more than one A (or AAAA) record, the default is to leave them all
    alone: the script logs a warning with the count and the IPs, changes nothing, and exits with 4. Only with

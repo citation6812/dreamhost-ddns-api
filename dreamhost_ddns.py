@@ -6,10 +6,12 @@ retired legacy API that older DreamHost DDNS scripts rely on. Standard library o
 
 Flow per record and address family:
   1. find the public IP (lookup service, then a fallback);
-  2. list the record's current A (or AAAA) records in DreamHost;
+  2. list the zone's A (and AAAA) records once (with zone set), or find the zone by walking
+     the parents of a single name;
   3. if one of them already has this IP, change nothing (no writes);
   4. otherwise, if an old record exists, replace it with one PUT, or create it with POST if
-     there is none, and wait for DreamHost's task.
+     there is none, and wait for DreamHost's task. Missing names are created together in one
+     POST; updates are one PUT per name (the PUT endpoint takes a single record).
   5. if the name has more than one A (or AAAA) record, nothing is changed and a warning is
      logged, unless prune_duplicates is enabled; then one record is updated with PUT and the
      extra old records are removed with DELETE.
@@ -33,6 +35,7 @@ import stat
 import sys
 import time
 import uuid
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse, urlunparse
@@ -55,6 +58,9 @@ RETRY_409_CODES = frozenset({"operation_in_progress", "idempotency_key_in_progre
 #: Longest Retry-After we sleep for; a longer one (e.g. an hourly quota) fails fast so the
 #: next cron run can try again.
 MAX_RETRY_DELAY = 120.0
+
+#: POST /v1/dns/{zone}: 1-38 records per request, "no more than 30 records of the same type".
+MAX_SAME_TYPE_PER_POST = 30
 
 _TASK_ID_RE = re.compile(r"^[1-9][0-9]*$")
 _NAME_RE = re.compile(r"^[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?$")
@@ -162,6 +168,10 @@ def normalize_base_url(value: Optional[str]) -> str:
     return urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
 
 
+def _belongs_to_zone(fqdn: str, zone: str) -> bool:
+    return fqdn == zone or fqdn.endswith("." + zone)
+
+
 def load_config(path: Optional[str], env: Optional[Mapping[str, str]] = None) -> Config:
     """Read the INI file (if given) and apply ``DREAMHOST_DDNS_*`` environment overrides."""
     env = os.environ if env is None else env
@@ -205,6 +215,16 @@ def load_config(path: Optional[str], env: Optional[Mapping[str, str]] = None) ->
     cfg.zone = zone or None
     if cfg.zone and not _NAME_RE.match(cfg.zone):
         raise ConfigError(f"zone {cfg.zone!r} is not a valid DNS zone name.")
+    if cfg.zone:
+        outside = [r for r in cfg.records if not _belongs_to_zone(r, cfg.zone)]
+        if outside:
+            raise ConfigError(f"Record(s) not in zone {cfg.zone}: {', '.join(outside)}.")
+    if len(cfg.records) > 1:
+        if not cfg.zone:
+            raise ConfigError(
+                f"{len(cfg.records)} records are configured but no zone is set. With two or "
+                "more records, set zone to the DreamHost zone that holds them all (e.g. "
+                "zone = example.com), so they can be checked with a single list call.")
     cfg.ipv6 = _parse_bool(values.get("ipv6", "no"), "ipv6")
     cfg.prune_duplicates = _parse_bool(values.get("prune_duplicates", "no"), "prune_duplicates")
     cfg.ip_lookup_url = _strip_quotes(values.get("ip_lookup_url", "")) or None
@@ -413,6 +433,22 @@ class DreamHostClient:
             raise
         self.wait_for_task(result, f"adding {rtype} {ip} for {name} in {zone}")
 
+    def add_records(self, zone: str, items: List[Tuple[str, str, str]]) -> None:
+        """Create several records with one POST (the API allows 1-38 per request, at most 30
+        of the same type) and wait for the single task."""
+        for start in range(0, len(items), MAX_SAME_TYPE_PER_POST):
+            chunk = items[start:start + MAX_SAME_TYPE_PER_POST]
+            body = {"records": [{"name": n, "type": t, "fields": {"ip": ip}}
+                                for n, t, ip in chunk]}
+            try:
+                result = self.request("POST", self.zone_path(zone), json_body=body)
+            except DreamHostError as exc:
+                if exc.code == "dns_record_already_exists" and len(chunk) == 1:
+                    log.info("%s %s %s already exists.", *chunk[0])
+                    return
+                raise
+            self.wait_for_task(result, f"adding {len(chunk)} record(s) in {zone}")
+
     def update_record(self, zone: str, record: Dict[str, Any], new_ip: str) -> None:
         """Replace an existing A/AAAA record's IP in one PUT.
 
@@ -495,98 +531,131 @@ def split_zone(fqdn: str, zone: Optional[str]) -> Tuple[str, str]:
     return zone, fqdn[: -(len(zone) + 1)]  # type: ignore[arg-type]
 
 
-def resolve_zone(client: DreamHostClient, fqdn: str, zone: Optional[str], rtype: str,
-                 cache: Dict[str, Tuple[str, List[Dict[str, Any]]]]
-                 ) -> Tuple[str, str, List[Dict[str, Any]]]:
-    """Find the zone for ``fqdn`` and return (zone, relative name, records of that name/type).
+@dataclass
+class NamePlan:
+    """What to do for one record name and address family, decided from the listing."""
 
-    With ``zone`` configured, one filtered list call is made. Otherwise each parent of the
-    name is tried, most specific first; 404/400 means "not a zone", the first 200 wins.
-    """
-    if fqdn in cache:
-        z, records = cache[fqdn]
-        return z, split_zone(fqdn, z)[1], records
-    if zone:
-        if fqdn != zone and not fqdn.endswith("." + zone):
-            raise ConfigError(f"Record {fqdn} is not in zone {zone}.")
-        candidates = [zone]
-    else:
-        labels = fqdn.split(".")
-        candidates = [".".join(labels[i:]) for i in range(0, len(labels) - 1)]
-    for candidate in candidates:
-        rel = split_zone(fqdn, candidate)[1]
-        try:
-            records = client.list_records(candidate, name=rel, rtype=rtype)
-        except DreamHostError as exc:
-            if not zone and exc.status in (400, 404):
-                log.debug("%s is not a DreamHost DNS zone (HTTP %s)", candidate, exc.status)
-                continue
-            raise
-        records = [r for r in records if _same_name(r, rel, fqdn)
-                   and str(r.get("type", "")).upper() == rtype]
-        cache[fqdn] = (candidate, records)
-        return candidate, rel, records
-    raise DDNSError(f"No DreamHost DNS zone found for {fqdn} (tried: {', '.join(candidates)}). "
-                    "Set zone in the config if the zone has a different name.")
+    fqdn: str
+    rel: str
+    rtype: str
+    new_ip: str
+    action: str  # "unchanged" | "skipped" | "update" | "create"
+    target: Optional[Dict[str, Any]] = None  # existing record to PUT
+    extras: List[Dict[str, Any]] = field(default_factory=list)  # old records to DELETE (prune)
+
+    @property
+    def label(self) -> str:
+        return f"{self.fqdn} {self.rtype}"
 
 
-def update_one(client: DreamHostClient, fqdn: str, zone_opt: Optional[str], rtype: str,
-               new_ip: str, *, dry_run: bool,
-               cache: Dict[str, Tuple[str, List[Dict[str, Any]]]],
-               prune_duplicates: bool = False) -> str:
-    """Sync one record/type to ``new_ip``.
-
-    Returns "changed" if something was (or would be) changed, "unchanged" if already up to
-    date, or "skipped" if the name has several records and pruning is not enabled.
-    """
-    zone, rel, records = resolve_zone(client, fqdn, zone_opt, rtype, cache)
+def plan_name(fqdn: str, zone: str, rtype: str, new_ip: str, zone_records: List[Dict[str, Any]],
+              *, prune_duplicates: bool) -> NamePlan:
+    """Decide the action for one name from the zone listing (no API calls)."""
+    rel = split_zone(fqdn, zone)[1]
+    records = [r for r in zone_records if _same_name(r, rel, fqdn)
+               and str(r.get("type", "")).upper() == rtype]
     current = [(r, _record_ip(r)) for r in records]
     have_new = [r for r, ip in current if ip == new_ip]
     stale = [r for r, ip in current if ip != new_ip]
-    label = f"{fqdn} {rtype}"
+    plan = NamePlan(fqdn, rel, rtype, new_ip, "unchanged")
 
     if len(records) > 1 and not prune_duplicates:
         ips = ", ".join(ip or str(r.get("value")) for r, ip in current)
         log.warning("%s: found %d %s records (%s); skipping and changing nothing. "
                     "Remove the extras yourself, or set prune_duplicates = true to let this "
-                    "script update one and delete the rest.", label, len(records), rtype, ips)
-        return "skipped"
+                    "script update one and delete the rest.", plan.label, len(records), rtype,
+                    ips)
+        plan.action = "skipped"
+        return plan
 
     if have_new and not stale:
-        log.info("%s: up to date (%s)", label, new_ip)
-        return "unchanged"
+        log.info("%s: up to date (%s)", plan.label, new_ip)
+        return plan
 
     if not have_new:
         target = next((r for r in stale if not r.get("isProtected")), None)
         if target is not None:
-            # One PUT replaces the old IP with the new one: never zero records, never two.
-            old_ip = _record_ip(target) or str(target.get("value"))
-            if dry_run:
-                log.info("%s: [dry-run] would update %s -> %s", label, old_ip, new_ip)
-            else:
-                client.update_record(zone, target, new_ip)
-                log.info("%s: updated %s -> %s", label, old_ip, new_ip)
+            plan.action = "update"
+            plan.target = target
             stale = [r for r in stale if r is not target]
         elif not stale:
-            # No record of this type at this name yet: create it.
-            if dry_run:
-                log.info("%s: [dry-run] would add %s", label, new_ip)
-            else:
-                client.add_record(zone, rel, rtype, new_ip)
-                log.info("%s: added %s", label, new_ip)
+            plan.action = "create"
+    # have_new and stale (only reachable with prune_duplicates): just remove the extras.
+    plan.extras = stale
+    return plan
 
-    for old in stale:
-        old_ip = _record_ip(old) or str(old.get("value"))
-        if old.get("isProtected"):
-            log.warning("%s: old record %s is protected by DreamHost; not removing it",
-                        label, old_ip)
-            continue
+
+def _ip_text(record: Mapping[str, Any]) -> str:
+    return _record_ip(record) or str(record.get("value"))
+
+
+def execute_plans(client: DreamHostClient, zone: str, plans: List[NamePlan], *,
+                  dry_run: bool) -> Dict[int, str]:
+    """Carry out the planned writes. Returns {plan index: "changed" | "failed"}.
+
+    Creates are batched into one POST; updates (PUT) and deletes are one request per record,
+    because the API's PUT and DELETE take a single record each.
+    """
+    results: Dict[int, str] = {}
+
+    def mark(i: int, status: str) -> None:
+        if results.get(i) != "failed":
+            results[i] = status
+
+    # 1. Creates: one POST for all missing names.
+    creates = [(i, p) for i, p in enumerate(plans) if p.action == "create"]
+    if creates:
+        names = ", ".join(p.label for _, p in creates)
         if dry_run:
-            log.info("%s: [dry-run] would remove old %s", label, old_ip)
+            for _, p in creates:
+                log.info("%s: [dry-run] would add %s", p.label, p.new_ip)
         else:
-            client.delete_record(zone, old)
-            log.info("%s: removed old %s", label, old_ip)
-    return "changed"
+            try:
+                client.add_records(zone, [(p.rel, p.rtype, p.new_ip) for _, p in creates])
+                for _, p in creates:
+                    log.info("%s: added %s", p.label, p.new_ip)
+            except DDNSError as exc:
+                log.error("Creating %d record(s) failed (%s): %s", len(creates), names, exc)
+                for i, _ in creates:
+                    mark(i, "failed")
+
+    # 2. Updates: one PUT per name.
+    for i, p in enumerate(plans):
+        if p.action != "update" or p.target is None:
+            continue
+        old_ip = _ip_text(p.target)
+        if dry_run:
+            log.info("%s: [dry-run] would update %s -> %s", p.label, old_ip, p.new_ip)
+            continue
+        try:
+            client.update_record(zone, p.target, p.new_ip)
+            log.info("%s: updated %s -> %s", p.label, old_ip, p.new_ip)
+        except DDNSError as exc:
+            log.error("%s: update %s -> %s failed: %s", p.label, old_ip, p.new_ip, exc)
+            mark(i, "failed")
+
+    # 3. Extra duplicates (prune_duplicates only): one DELETE per record.
+    for i, p in enumerate(plans):
+        for old in p.extras:
+            old_ip = _ip_text(old)
+            if old.get("isProtected"):
+                log.warning("%s: old record %s is protected by DreamHost; not removing it",
+                            p.label, old_ip)
+                continue
+            if dry_run:
+                log.info("%s: [dry-run] would remove old %s", p.label, old_ip)
+                continue
+            try:
+                client.delete_record(zone, old)
+                log.info("%s: removed old %s", p.label, old_ip)
+            except DDNSError as exc:
+                log.error("%s: removing old %s failed: %s", p.label, old_ip, exc)
+                mark(i, "failed")
+
+    for i, p in enumerate(plans):
+        if p.action in ("create", "update") or p.extras:
+            results.setdefault(i, "changed")
+    return results
 
 
 def run(cfg: Config, *, dry_run: bool = False,
@@ -599,27 +668,70 @@ def run(cfg: Config, *, dry_run: bool = False,
                          + list(DEFAULT_IPV6_URLS)))
 
     ok = failed = skipped = 0
+
+    # Public IPs first (no DreamHost calls).
+    ips: Dict[str, str] = {}
     for rtype, version, urls in families:
         try:
-            public_ip = ip_lookup(version, urls)
+            ips[rtype] = ip_lookup(version, urls)
         except DDNSError as exc:
             log.error("%s", exc)
             failed += len(cfg.records)
-            continue
-        cache: Dict[str, Tuple[str, List[Dict[str, Any]]]] = {}
-        for fqdn in cfg.records:
+
+    # Zone + one listing per zone (all needed types in a single GET).
+    zone = cfg.zone
+    zone_records: Optional[List[Dict[str, Any]]] = None
+    if ips and zone is None:
+        if len(cfg.records) > 1:
+            raise ConfigError("zone is required when two or more records are configured.")
+        fqdn = cfg.records[0]
+        labels = fqdn.split(".")
+        for candidate in [".".join(labels[i:]) for i in range(0, len(labels) - 1)]:
             try:
-                result = update_one(client, fqdn, cfg.zone, rtype, public_ip, dry_run=dry_run,
-                                    cache=cache, prune_duplicates=cfg.prune_duplicates)
-                if result == "skipped":
-                    skipped += 1
-                else:
-                    ok += 1
-            except ConfigError:
-                raise
-            except DDNSError as exc:
-                log.error("%s %s: %s", fqdn, rtype, exc)
+                # Filtered by the name, as before, so the answer stays small.
+                zone_records = client.list_records(candidate, name=split_zone(fqdn, candidate)[1])
+            except DreamHostError as exc:
+                if exc.status in (400, 404):
+                    log.debug("%s is not a DreamHost DNS zone (HTTP %s)", candidate, exc.status)
+                    continue
+                log.error("%s", exc)
+                failed += len(ips) * len(cfg.records)
+                zone_records = None
+                break
+            zone = candidate
+            break
+        else:
+            log.error("No DreamHost DNS zone found for %s. Set zone in the config if the zone "
+                      "has a different name.", fqdn)
+            failed += len(ips) * len(cfg.records)
+    elif ips:
+        outside = [r for r in cfg.records if not _belongs_to_zone(r, zone)]
+        if outside:
+            raise ConfigError(f"Record(s) not in zone {zone}: {', '.join(outside)}.")
+        try:
+            types = ",".join(rtype for rtype, _, _ in families if rtype in ips)
+            zone_records = client.list_records(zone, rtype=types or None)
+        except DDNSError as exc:
+            log.error("%s", exc)
+            failed += len(ips) * len(cfg.records)
+
+    if zone is not None and zone_records is not None:
+        plans: List[NamePlan] = []
+        for rtype, _, _ in families:
+            if rtype not in ips:
+                continue
+            for fqdn in cfg.records:
+                plans.append(plan_name(fqdn, zone, rtype, ips[rtype], zone_records,
+                                       prune_duplicates=cfg.prune_duplicates))
+        results = execute_plans(client, zone, plans, dry_run=dry_run)
+        for i, p in enumerate(plans):
+            if p.action == "skipped":
+                skipped += 1
+            elif results.get(i) == "failed":
                 failed += 1
+            else:
+                ok += 1
+
     log.debug("DreamHost API calls this run: %s", client.calls)
     if failed and ok:
         return 3

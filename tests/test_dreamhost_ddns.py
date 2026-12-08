@@ -65,7 +65,7 @@ def test_list_is_filtered_by_name_and_type(fake):
     dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
            ip_lookup=fake_lookup({4: V4}))
     gets = [p for m, p in fake.requests if m == "GET" and "/dns/" in p]
-    assert gets == ["/v1/dns/example.com?name=home&type=A"]
+    assert gets == ["/v1/dns/example.com?type=A"]  
 
 
 def test_duplicate_records_skipped_by_default(fake, caplog):
@@ -337,3 +337,128 @@ def test_base_url_rules():
 
 def test_cli_config_error_exit_code(tmp_path, capsys):
     assert dd.main(["--config", str(tmp_path / "missing.ini")]) == 1
+
+
+# --- multiple names ---------------------------------------------------------------
+
+NAMES10 = ", ".join(f"h{i}.example.com" for i in range(10))
+
+
+def dns_gets(fake):
+    return [p for m, p in fake.requests if m == "GET" and "/dns/" in p]
+
+
+def test_multi_requires_zone(tmp_path):
+    path = write_ini(tmp_path, "[dreamhost]\napi_key = x\nrecords = a.example.com, b.example.com\n")
+    with pytest.raises(dd.ConfigError, match="zone"):
+        dd.load_config(path, env={})
+    cfg = dd.load_config(write_ini(
+        tmp_path, "[dreamhost]\napi_key = x\nrecords = a.example.com, b.example.com\n"
+                  "zone = example.com\n"), env={})
+    assert cfg.zone == "example.com"
+    # a single name still works without zone
+    assert dd.load_config(write_ini(
+        tmp_path, "[dreamhost]\napi_key = x\nrecords = a.example.com\n"), env={}).zone is None
+
+
+def test_name_outside_zone_is_config_error(tmp_path):
+    with pytest.raises(dd.ConfigError, match="not in zone"):
+        dd.load_config(write_ini(
+            tmp_path, "[dreamhost]\napi_key = x\nrecords = a.example.com, b.other.org\n"
+                      "zone = example.com\n"), env={})
+
+
+def test_ten_names_no_change_one_list_call(fake):
+    for i in range(10):
+        fake.add("example.com", f"h{i}", "A", V4)
+    rc = dd.run(make_cfg(fake, records=NAMES10, zone="example.com"), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert dns_gets(fake) == ["/v1/dns/example.com?type=A"]
+    assert fake.writes() == []
+
+
+def test_ten_missing_names_one_batched_post(fake):
+    rc = dd.run(make_cfg(fake, records=NAMES10, zone="example.com"), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.writes() == ["POST"]
+    post = [b for m, b in fake.bodies if m == "POST"][0]
+    assert len(post["records"]) == 10
+    assert all(fake.values("example.com", f"h{i}", "A") == [V4] for i in range(10))
+    task_gets = [p for m, p in fake.requests if "/tasks/" in p]
+    assert len(task_gets) == 1  # one task for the batch
+
+
+def test_updates_are_per_name_put(fake):
+    for i in range(3):
+        fake.add("example.com", f"h{i}", "A", OLD_V4)
+    rc = dd.run(make_cfg(fake, records="h0.example.com, h1.example.com, h2.example.com",
+                         zone="example.com"), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.writes() == ["PUT", "PUT", "PUT"]
+    assert len(dns_gets(fake)) == 1
+
+
+def test_mixed_create_update_unchanged(fake):
+    fake.add("example.com", "h0", "A", V4)      # unchanged
+    fake.add("example.com", "h1", "A", OLD_V4)  # update
+    rc = dd.run(make_cfg(fake, records="h0.example.com, h1.example.com, h2.example.com",
+                         zone="example.com"), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert sorted(fake.writes()) == ["POST", "PUT"]
+    assert fake.values("example.com", "h2", "A") == [V4]
+
+
+def test_skipped_duplicate_does_not_block_others(fake):
+    fake.add("example.com", "h0", "A", OLD_V4)
+    fake.add("example.com", "h0", "A", "9.9.9.9")  # duplicate -> skipped
+    rc = dd.run(make_cfg(fake, records="h0.example.com, h1.example.com", zone="example.com"),
+                client=client_for(fake, []), ip_lookup=fake_lookup({4: V4}))
+    assert rc == 4
+    assert fake.writes() == ["POST"]
+    assert fake.values("example.com", "h0", "A") == sorted([OLD_V4, "9.9.9.9"])
+    assert fake.values("example.com", "h1", "A") == [V4]
+
+
+def test_failed_update_does_not_block_create(fake, caplog):
+    fake.add("example.com", "h0", "A", OLD_V4)
+    fake.final_task_status = "failure"
+    with caplog.at_level(logging.ERROR):
+        rc = dd.run(make_cfg(fake, records="h0.example.com, h1.example.com", zone="example.com"),
+                    client=client_for(fake, []), ip_lookup=fake_lookup({4: V4}))
+    assert rc == 2  # both failed (the fake fails every task)
+    assert sorted(fake.writes()) == ["POST", "PUT"]  # the create was still attempted
+    assert "h0.example.com A" in caplog.text and "h1.example.com A" in caplog.text
+
+
+def test_failed_batch_create_reports_names(fake, caplog):
+    fake.final_task_status = "failure"
+    with caplog.at_level(logging.ERROR):
+        rc = dd.run(make_cfg(fake, records="h0.example.com, h1.example.com", zone="example.com"),
+                    client=client_for(fake, []), ip_lookup=fake_lookup({4: V4}))
+    assert rc == 2
+    assert "h0.example.com A, h1.example.com A" in caplog.text
+
+
+def test_ipv6_with_zone_single_list_for_both_types(fake):
+    fake.add("example.com", "h0", "A", V4)
+    rc = dd.run(make_cfg(fake, records="h0.example.com, h1.example.com", zone="example.com",
+                         ipv6=True), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4, 6: V6}))
+    assert rc == 0
+    gets = dns_gets(fake)
+    assert len(gets) == 1 and "type=A%2CAAAA" in gets[0]
+
+
+def test_one_failed_put_others_succeed(fake, caplog):
+    fake.add("example.com", "h0", "A", OLD_V4)
+    fake.put_fails = True
+    with caplog.at_level(logging.ERROR):
+        rc = dd.run(make_cfg(fake, records="h0.example.com, h1.example.com", zone="example.com"),
+                    client=client_for(fake, []), ip_lookup=fake_lookup({4: V4}))
+    assert rc == 3  # h1 created, h0 update failed
+    assert fake.values("example.com", "h1", "A") == [V4]
+    assert "h0.example.com A: update" in caplog.text

@@ -73,6 +73,8 @@ class FakeDreamHost:
                     return 409, {"code": "dns_record_already_exists", "message": "exists"}
                 self.add(zone, rec["name"], rec["type"], ip)
             return 202, self._task()
+        if method == "PUT" and getattr(self, "put_fails", False):
+            return 400, {"code": "invalid_parameter", "message": "Invalid request parameters."}
         if method == "PUT":
             cur = (body or {}).get("currentRecord") or {}
             new = (body or {}).get("newRecord") or {}
