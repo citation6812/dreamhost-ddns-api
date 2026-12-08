@@ -58,6 +58,7 @@ chmod 600 ~/.config/dreamhost-ddns.ini
 | `ipv6_lookup_url` | no | Same for IPv6. Defaults: `https://api6.ipify.org`, then `https://ipv6.icanhazip.com`. |
 | `task_timeout` | no | Seconds to wait for DreamHost to finish a change (default 900). |
 | `base_url` | no | API base URL (default `https://api.dreamhost.com/v1`). |
+| `prune_duplicates` | no | What to do when a name has **more than one** A (or AAAA) record. Default `no`: warn, change nothing, exit 4. `yes`: update one record and delete the extra old ones (never protected ones). Env: `DREAMHOST_DDNS_PRUNE_DUPLICATES`. |
 
 Every key can be overridden by an environment variable named `DREAMHOST_DDNS_` + the key in capitals, e.g.
 `DREAMHOST_DDNS_API_KEY`, `DREAMHOST_DDNS_RECORDS`. A plain `DREAMHOST_API_KEY` in the environment is ignored.
@@ -91,6 +92,7 @@ limits writes per account to 300 POST/hour and 100 DELETE/hour; writes only happ
 | 1 | Configuration error. |
 | 2 | Every record failed (IP lookup or DreamHost API error). |
 | 3 | Some records failed (e.g. IPv4 updated but the IPv6 lookup failed). |
+| 4 | Skipped: a name has more than one A/AAAA record and `prune_duplicates` is off, so nothing was changed for it. Reported when no record failed; 2 or 3 take precedence if something failed. |
 
 Log lines look like:
 
@@ -121,9 +123,13 @@ For each record (and for AAAA too if `ipv6 = yes`):
 
    If there is no record of that type yet, it is created with `POST /v1/dns/{zone}` and
    `{"records":[{"name":"home","type":"A","fields":{"ip":"<new ip>"}}]}`. Either way the script waits for DreamHost's
-   task (`GET /v1/tasks/{taskId}`: first check after 30 s, then every 60 s). If several old records exist at the same
-   name, the extra ones are then removed with `DELETE /v1/dns/{zone}`, sending `name`, `type` and `value` exactly as the
-   list returned them.
+   task (`GET /v1/tasks/{taskId}`: first check after 30 s, then every 60 s).
+
+5. **Several records at one name.** If the name has more than one A (or AAAA) record, the default is to leave them all
+   alone: the script logs a warning with the count and the IPs, changes nothing, and exits with 4. Only with
+   `prune_duplicates = yes` does it update one record (PUT) and remove the extra old ones with `DELETE /v1/dns/{zone}`,
+   sending `name`, `type` and `value` exactly as the list returned them. Records DreamHost marks as protected are never
+   removed either way.
 
 Writes carry an `Idempotency-Key` header (reused on retries). 429/500/502/503/504 are retried with backoff, honouring
 `Retry-After` up to 120 s. Records DreamHost marks as protected are never removed.

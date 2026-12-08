@@ -68,14 +68,63 @@ def test_list_is_filtered_by_name_and_type(fake):
     assert gets == ["/v1/dns/example.com?name=home&type=A"]
 
 
-def test_duplicate_old_records_put_one_delete_rest(fake):
+def test_duplicate_records_skipped_by_default(fake, caplog):
     fake.add("example.com", "home", "A", OLD_V4)
     fake.add("example.com", "home", "A", "9.9.9.9")
+    with caplog.at_level(logging.WARNING):
+        rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
+                    ip_lookup=fake_lookup({4: V4}))
+    assert rc == 4
+    assert fake.writes() == []
+    assert fake.values("example.com", "home", "A") == sorted([OLD_V4, "9.9.9.9"])
+    assert "found 2 A records" in caplog.text
+    assert OLD_V4 in caplog.text and "9.9.9.9" in caplog.text
+
+
+def test_duplicate_records_including_current_ip_skipped_by_default(fake):
+    fake.add("example.com", "home", "A", OLD_V4)
+    fake.add("example.com", "home", "A", V4)
     rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
                 ip_lookup=fake_lookup({4: V4}))
+    assert rc == 4
+    assert fake.writes() == []
+
+
+def test_duplicate_skip_dry_run_also_skips(fake):
+    fake.add("example.com", "home", "A", OLD_V4)
+    fake.add("example.com", "home", "A", "9.9.9.9")
+    rc = dd.run(make_cfg(fake, zone="example.com"), dry_run=True, client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 4
+    assert fake.writes() == []
+
+
+def test_opt_in_prune_put_one_delete_rest(fake):
+    fake.add("example.com", "home", "A", OLD_V4)
+    fake.add("example.com", "home", "A", "9.9.9.9")
+    rc = dd.run(make_cfg(fake, zone="example.com", prune_duplicates=True),
+                client=client_for(fake, []), ip_lookup=fake_lookup({4: V4}))
     assert rc == 0
     assert fake.writes() == ["PUT", "DELETE"]
     assert fake.values("example.com", "home", "A") == [V4]
+
+
+def test_opt_in_prune_never_deletes_protected(fake):
+    fake.add("example.com", "home", "A", OLD_V4, protected=True)
+    fake.add("example.com", "home", "A", "9.9.9.9")
+    rc = dd.run(make_cfg(fake, zone="example.com", prune_duplicates=True),
+                client=client_for(fake, []), ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.writes() == ["PUT"]
+    assert fake.values("example.com", "home", "A") == sorted([OLD_V4, V4])
+
+
+def test_skip_does_not_mask_failures(fake):
+    fake.add("example.com", "home", "A", OLD_V4)
+    fake.add("example.com", "home", "A", "9.9.9.9")
+    rc = dd.run(make_cfg(fake, zone="example.com", ipv6=True), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4, 6: dd.DDNSError("no ipv6")}))
+    assert rc == 2
 
 
 def test_missing_record_is_created(fake):
@@ -85,11 +134,11 @@ def test_missing_record_is_created(fake):
     assert fake.values("example.com", "home", "A") == [V4]
 
 
-def test_new_already_present_only_removes_stale(fake):
+def test_opt_in_prune_new_already_present_only_removes_stale(fake):
     fake.add("example.com", "home", "A", OLD_V4)
     fake.add("example.com", "home", "A", V4)
-    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
-                ip_lookup=fake_lookup({4: V4}))
+    rc = dd.run(make_cfg(fake, zone="example.com", prune_duplicates=True),
+                client=client_for(fake, []), ip_lookup=fake_lookup({4: V4}))
     assert rc == 0
     assert fake.writes() == ["DELETE"]
     assert fake.values("example.com", "home", "A") == [V4]
@@ -249,6 +298,18 @@ def test_env_overrides_file_but_generic_key_ignored(tmp_path):
     assert cfg.api_key == "fromenv"
     cfg = dd.load_config(path, env={"DREAMHOST_API_KEY": "should-not-be-used"})
     assert cfg.api_key == "fromfile"
+
+
+def test_prune_duplicates_config_and_env(tmp_path):
+    base = "[dreamhost]\napi_key = x\nrecords = a.example.com\n"
+    assert dd.load_config(write_ini(tmp_path, base), env={}).prune_duplicates is False
+    cfg = dd.load_config(write_ini(tmp_path, base + "prune_duplicates = yes\n"), env={})
+    assert cfg.prune_duplicates is True
+    cfg = dd.load_config(write_ini(tmp_path, base), env={"DREAMHOST_DDNS_PRUNE_DUPLICATES": "true"})
+    assert cfg.prune_duplicates is True
+    cfg = dd.load_config(write_ini(tmp_path, base + "prune_duplicates = yes\n"),
+                         env={"DREAMHOST_DDNS_PRUNE_DUPLICATES": "no"})
+    assert cfg.prune_duplicates is False
 
 
 def test_missing_key_or_records(tmp_path):

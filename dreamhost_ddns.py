@@ -9,11 +9,14 @@ Flow per record and address family:
   2. list the record's current A (or AAAA) records in DreamHost;
   3. if one of them already has this IP, change nothing (no writes);
   4. otherwise, if an old record exists, replace it with one PUT, or create it with POST if
-     there is none, and wait for DreamHost's task. Extra duplicate old records are then
-     removed with DELETE.
+     there is none, and wait for DreamHost's task.
+  5. if the name has more than one A (or AAAA) record, nothing is changed and a warning is
+     logged, unless prune_duplicates is enabled; then one record is updated with PUT and the
+     extra old records are removed with DELETE.
 
 Exit codes: 0 = ok (updated or already up to date), 1 = configuration error,
-2 = every record failed, 3 = some records failed.
+2 = every record failed, 3 = some records failed, 4 = skipped (duplicate records, nothing
+changed; takes precedence over 0 but not over 2 or 3).
 """
 
 from __future__ import annotations
@@ -114,6 +117,7 @@ class Config:
         self.ipv6_lookup_url: Optional[str] = None
         self.base_url = DEFAULT_BASE_URL
         self.task_timeout = 900.0
+        self.prune_duplicates = False
 
     def __repr__(self) -> str:  # never leak the key
         return f"Config(records={self.records!r}, zone={self.zone!r}, ipv6={self.ipv6!r})"
@@ -182,7 +186,7 @@ def load_config(path: Optional[str], env: Optional[Mapping[str, str]] = None) ->
     if parser.has_section("dreamhost"):
         values.update({k: v for k, v in parser.items("dreamhost")})
     for key in ("api_key", "records", "zone", "ipv6", "ip_lookup_url", "ipv6_lookup_url",
-                "base_url", "task_timeout"):
+                "base_url", "task_timeout", "prune_duplicates"):
         env_value = env.get(ENV_PREFIX + key.upper())
         if env_value is not None and env_value != "":
             values[key] = env_value
@@ -202,6 +206,7 @@ def load_config(path: Optional[str], env: Optional[Mapping[str, str]] = None) ->
     if cfg.zone and not _NAME_RE.match(cfg.zone):
         raise ConfigError(f"zone {cfg.zone!r} is not a valid DNS zone name.")
     cfg.ipv6 = _parse_bool(values.get("ipv6", "no"), "ipv6")
+    cfg.prune_duplicates = _parse_bool(values.get("prune_duplicates", "no"), "prune_duplicates")
     cfg.ip_lookup_url = _strip_quotes(values.get("ip_lookup_url", "")) or None
     cfg.ipv6_lookup_url = _strip_quotes(values.get("ipv6_lookup_url", "")) or None
     for url in (cfg.ip_lookup_url, cfg.ipv6_lookup_url):
@@ -527,17 +532,29 @@ def resolve_zone(client: DreamHostClient, fqdn: str, zone: Optional[str], rtype:
 
 def update_one(client: DreamHostClient, fqdn: str, zone_opt: Optional[str], rtype: str,
                new_ip: str, *, dry_run: bool,
-               cache: Dict[str, Tuple[str, List[Dict[str, Any]]]]) -> bool:
-    """Sync one record/type to ``new_ip``. Returns True if something was (or would be) changed."""
+               cache: Dict[str, Tuple[str, List[Dict[str, Any]]]],
+               prune_duplicates: bool = False) -> str:
+    """Sync one record/type to ``new_ip``.
+
+    Returns "changed" if something was (or would be) changed, "unchanged" if already up to
+    date, or "skipped" if the name has several records and pruning is not enabled.
+    """
     zone, rel, records = resolve_zone(client, fqdn, zone_opt, rtype, cache)
     current = [(r, _record_ip(r)) for r in records]
     have_new = [r for r, ip in current if ip == new_ip]
     stale = [r for r, ip in current if ip != new_ip]
     label = f"{fqdn} {rtype}"
 
+    if len(records) > 1 and not prune_duplicates:
+        ips = ", ".join(ip or str(r.get("value")) for r, ip in current)
+        log.warning("%s: found %d %s records (%s); skipping and changing nothing. "
+                    "Remove the extras yourself, or set prune_duplicates = true to let this "
+                    "script update one and delete the rest.", label, len(records), rtype, ips)
+        return "skipped"
+
     if have_new and not stale:
         log.info("%s: up to date (%s)", label, new_ip)
-        return False
+        return "unchanged"
 
     if not have_new:
         target = next((r for r in stale if not r.get("isProtected")), None)
@@ -569,7 +586,7 @@ def update_one(client: DreamHostClient, fqdn: str, zone_opt: Optional[str], rtyp
         else:
             client.delete_record(zone, old)
             log.info("%s: removed old %s", label, old_ip)
-    return True
+    return "changed"
 
 
 def run(cfg: Config, *, dry_run: bool = False,
@@ -581,7 +598,7 @@ def run(cfg: Config, *, dry_run: bool = False,
         families.append(("AAAA", 6, ([cfg.ipv6_lookup_url] if cfg.ipv6_lookup_url else [])
                          + list(DEFAULT_IPV6_URLS)))
 
-    ok = failed = 0
+    ok = failed = skipped = 0
     for rtype, version, urls in families:
         try:
             public_ip = ip_lookup(version, urls)
@@ -592,8 +609,12 @@ def run(cfg: Config, *, dry_run: bool = False,
         cache: Dict[str, Tuple[str, List[Dict[str, Any]]]] = {}
         for fqdn in cfg.records:
             try:
-                update_one(client, fqdn, cfg.zone, rtype, public_ip, dry_run=dry_run, cache=cache)
-                ok += 1
+                result = update_one(client, fqdn, cfg.zone, rtype, public_ip, dry_run=dry_run,
+                                    cache=cache, prune_duplicates=cfg.prune_duplicates)
+                if result == "skipped":
+                    skipped += 1
+                else:
+                    ok += 1
             except ConfigError:
                 raise
             except DDNSError as exc:
@@ -604,6 +625,8 @@ def run(cfg: Config, *, dry_run: bool = False,
         return 3
     if failed:
         return 2
+    if skipped:
+        return 4
     return 0
 
 
