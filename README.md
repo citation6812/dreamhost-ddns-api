@@ -129,7 +129,7 @@ DreamHost tasks took about 1.5 to 3.5 minutes in our live tests):
 | --- | --- |
 | No change | 1 call (the list) |
 | IP changed, all 10 names already have a record | 1 list + 10 PUTs (one per name) + polling per PUT |
-| IP changed, all 10 names missing | 1 list + 1 batched POST + polling for that one task (batched create not yet live-tested) |
+| IP changed, all 10 names missing | 1 list + 1 batched POST + polling for that one task (batched create live-tested Dec 8, 2026: 3 names, one POST, one task) |
 
 ## How it works
 
@@ -158,8 +158,7 @@ For each record (and for AAAA too if `ipv6 = yes`):
    **Several names:** all missing names are created with **one** POST, because the create endpoint takes a list:
    `"records": [ ... ]`, "between 1 and 38 records per request, with no more than 30 records of the same type". That
    batch returns one task, which is polled once. The update (PUT) endpoint takes a single `currentRecord` /
-   `newRecord` pair, so updates are still one PUT per name, each with its own task. Batched creates are **not yet
-   live-tested**. A skipped name (duplicates) or a failed name doesn't stop the others; if a batch create fails, the
+   `newRecord` pair, so updates are still one PUT per name, each with its own task. Batched creates were **live-tested** on Dec 8, 2026 (3 names in one POST, one task). A skipped name (duplicates) or a failed name doesn't stop the others; if a batch create fails, the
    error log lists the names in that batch.
 
 5. **Several records at one name.** If the name has more than one A (or AAAA) record, the default is to leave them all
