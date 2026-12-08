@@ -32,7 +32,7 @@ Just the script:
 curl -LO https://raw.githubusercontent.com/citation6812/dreamhost-ddns-api/main/dreamhost_ddns.py
 ```
 
-Or with pip (once published on PyPI):
+Or with pip:
 
 ```bash
 pip install dreamhost-ddns-api
@@ -40,7 +40,7 @@ pip install dreamhost-ddns-api
 
 ## Configuration
 
-Copy [`examples/dreamhost-ddns.ini`](examples/dreamhost-ddns.ini), e.g. to `~/.config/dreamhost-ddns.ini`:
+Copy [`examples/dreamhost-ddns.ini`](examples/dreamhost-ddns.ini) to a private location, for example `~/.config/dreamhost-ddns.ini`:
 
 ```ini
 [dreamhost]
@@ -64,7 +64,7 @@ chmod 600 ~/.config/dreamhost-ddns.ini
 | `ipv6_lookup_url` | no | Same for IPv6. Defaults: `https://api6.ipify.org`, then `https://ipv6.icanhazip.com`. |
 | `task_timeout` | no | Seconds to wait for DreamHost to finish a change (default 900). |
 | `base_url` | no | API base URL (default `https://api.dreamhost.com/v1`). |
-| `prune_duplicates` | no | What to do when a name has **more than one** A (or AAAA) record. Default `no`: warn, change nothing, exit 4. `yes`: update one record and delete the extra old ones (never protected ones). Env: `DREAMHOST_DDNS_PRUNE_DUPLICATES`. |
+| `prune_duplicates` | no | What to do when a name has **more than one** A (or AAAA) record. Default `no`: warn, change nothing, exit 4. `yes`: update one record and delete the extra old ones. Records DreamHost marks as protected are never changed or deleted. |
 
 Every key can be overridden by an environment variable named `DREAMHOST_DDNS_` + the key in capitals, e.g.
 `DREAMHOST_DDNS_API_KEY`, `DREAMHOST_DDNS_RECORDS`. A plain `DREAMHOST_API_KEY` in the environment is ignored.
@@ -72,7 +72,7 @@ Every key can be overridden by an environment variable named `DREAMHOST_DDNS_` +
 ## Run
 
 ```bash
-python3 dreamhost_ddns.py --config ~/.config/dreamhost-ddns.ini --dry-run   # show what would change
+python3 dreamhost_ddns.py --config ~/.config/dreamhost-ddns.ini --dry-run   # -n: show what would change, write nothing
 python3 dreamhost_ddns.py --config ~/.config/dreamhost-ddns.ini
 ```
 
@@ -95,15 +95,16 @@ Every 5 minutes, appending to a log:
 */5 * * * * python3 /home/user/dreamhost_ddns.py --config /home/user/.config/dreamhost-ddns.ini >> /home/user/dreamhost-ddns.log 2>&1
 ```
 
-If cron (or an OMV Scheduled Task) emails the job's output, add `-q` so you only get mail when something needs
+If cron (or another scheduler) emails the job's output, add `-q` so you only get mail when something needs
 attention. Use `--changes` instead if you also want an email when a record is updated:
 
 ```cron
 */5 * * * * python3 /home/user/dreamhost_ddns.py --config /home/user/.config/dreamhost-ddns.ini -q
 ```
 
-When nothing changed, a run makes one IP lookup and one DreamHost list call (a GET) per record, and no writes. DreamHost
-limits writes per account to 300 POST/hour and 100 DELETE/hour; writes only happen when your IP changes.
+When nothing changed, a run with `zone` set makes one IP lookup per address family and one DreamHost list call (a
+GET), and no writes. DreamHost limits writes per account to 300 POST/hour and 100 DELETE/hour; writes only happen
+when your IP changes.
 
 ### Exit codes
 
@@ -138,13 +139,13 @@ records = caddy1.example.com, caddy2.example.com, caddy3.example.com
 All names must be in that one zone. Names in different zones need separate runs.
 
 DreamHost API calls per run (not counting task polling; each write's task is checked after 30 s, then every 60 s, and
-DreamHost tasks took about 1.5 to 3.5 minutes in our live tests):
+DreamHost tasks took about 1.5 to 3.5 minutes in live tests):
 
 | Situation | 10 names |
 | --- | --- |
 | No change | 1 call (the list) |
 | IP changed, all 10 names already have a record | 1 list + 10 PUTs (one per name) + polling per PUT |
-| IP changed, all 10 names missing | 1 list + 1 batched POST + polling for that one task (batched create live-tested Dec 8, 2026: 3 names, one POST, one task) |
+| IP changed, all 10 names missing | 1 list + 1 batched POST + polling for that one task |
 
 ## How it works
 
@@ -155,10 +156,10 @@ For each record (and for AAAA too if `ipv6 = yes`):
 2. **List (once per run).** With `zone` set, one `GET /v1/dns/{zone}?type=A` (or `type=A,AAAA` if `ipv6 = yes`) lists
    the zone's A/AAAA records, and each configured name is matched locally. DreamHost's docs don't describe pagination
    for the DNS list, so one call gets everything. Without `zone` (single name only), each parent of the name is tried,
-   most specific first, until DreamHost answers 200 instead of 404 "domain not found". Each failed try is an extra API
-   call, so if the zone lookup had to try more than once, the run logs an INFO tip:
-   `Tip: set zone = example.com in the config to skip zone lookup and save API calls`. Setting `zone` saves that call
-   on every run. The tip is hidden by `-q` and `--changes`.
+   most specific first, until DreamHost answers 200 instead of 404 "domain not found" (a 400 is also treated as "not a
+   zone"). Each failed try is an extra API call, so if the zone lookup had to try more than once, the run logs an INFO
+   tip: `Tip: set zone = example.com in the config to skip zone lookup and save API calls`. Setting `zone` avoids those
+   extra calls on every run. The tip is hidden by `-q` and `--changes`.
 3. **Compare.** If the current IP is already in the record and there are no other A records at that name, nothing is
    written.
 4. **Update.** Otherwise, if an old A/AAAA record exists at that name, it is replaced in place with one
@@ -176,17 +177,18 @@ For each record (and for AAAA too if `ipv6 = yes`):
    **Several names:** all missing names are created with **one** POST, because the create endpoint takes a list:
    `"records": [ ... ]`, "between 1 and 38 records per request, with no more than 30 records of the same type". That
    batch returns one task, which is polled once. The update (PUT) endpoint takes a single `currentRecord` /
-   `newRecord` pair, so updates are still one PUT per name, each with its own task. Batched creates were **live-tested** on Dec 8, 2026 (3 names in one POST, one task). A skipped name (duplicates) or a failed name doesn't stop the others; if a batch create fails, the
+   `newRecord` pair, so updates are still one PUT per name, each with its own task. Batched creates were **live-tested**
+   on December 8, 2026 (3 names in one POST, one task). A skipped name (duplicates) or a failed name doesn't stop the others; if a batch create fails, the
    error log lists the names in that batch.
 
 5. **Several records at one name.** If the name has more than one A (or AAAA) record, the default is to leave them all
    alone: the script logs a warning with the count and the IPs, changes nothing, and exits with 4. Only with
    `prune_duplicates = yes` does it update one record (PUT) and remove the extra old ones with `DELETE /v1/dns/{zone}`,
    sending `name`, `type` and `value` exactly as the list returned them. Records DreamHost marks as protected are never
-   removed either way.
+   changed or deleted.
 
 Writes carry an `Idempotency-Key` header (reused on retries). 429/500/502/503/504 are retried with backoff, honouring
-`Retry-After` up to 120 s. Records DreamHost marks as protected are never removed.
+`Retry-After` up to 120 s.
 
 ## Releasing
 
@@ -216,4 +218,4 @@ This is an independent project. It is not affiliated with, endorsed by, or suppo
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+[MIT](LICENSE), copyright (c) 2026 Christopher Ryman.
