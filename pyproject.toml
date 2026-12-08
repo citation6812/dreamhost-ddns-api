@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Christopher Ryman" }]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 keywords = ["ddns", "dynamic-dns", "dreamhost", "dns", "dyndns"]
 classifiers = [
     "Development Status :: 3 - Alpha",

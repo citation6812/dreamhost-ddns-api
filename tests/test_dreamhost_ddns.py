@@ -46,13 +46,35 @@ def test_no_change_makes_no_writes(fake):
     assert [m for m, _ in fake.requests] == ["GET"]
 
 
-def test_changed_ip_adds_then_removes_old(fake):
+def test_changed_ip_uses_single_put_like_reference_script(fake):
     fake.add("example.com", "home", "A", OLD_V4)
-    sleeps = []
-    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, sleeps),
+    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
                 ip_lookup=fake_lookup({4: V4}))
     assert rc == 0
-    assert fake.writes() == ["POST", "DELETE"]  # new one first: no gap
+    assert fake.writes() == ["PUT"]
+    put_body = [b for m, b in fake.bodies if m == "PUT"][0]
+    assert put_body == {
+        "currentRecord": {"name": "home", "type": "A", "value": OLD_V4},
+        "newRecord": {"name": "home", "type": "A", "fields": {"ip": V4}},
+    }
+    assert fake.values("example.com", "home", "A") == [V4]
+
+
+def test_list_is_filtered_by_name_and_type(fake):
+    fake.add("example.com", "home", "A", V4)
+    dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
+           ip_lookup=fake_lookup({4: V4}))
+    gets = [p for m, p in fake.requests if m == "GET" and "/dns/" in p]
+    assert gets == ["/v1/dns/example.com?name=home&type=A"]
+
+
+def test_duplicate_old_records_put_one_delete_rest(fake):
+    fake.add("example.com", "home", "A", OLD_V4)
+    fake.add("example.com", "home", "A", "9.9.9.9")
+    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
+                ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert fake.writes() == ["PUT", "DELETE"]
     assert fake.values("example.com", "home", "A") == [V4]
 
 
@@ -81,7 +103,7 @@ def test_dry_run_changes_nothing(fake, caplog):
     assert rc == 0
     assert fake.writes() == []
     assert fake.values("example.com", "home", "A") == [OLD_V4]
-    assert "[dry-run] would add" in caplog.text
+    assert "[dry-run] would update" in caplog.text
 
 
 def test_zone_autodetect_and_subdomain(fake):
@@ -151,12 +173,16 @@ def test_bad_api_key_and_no_key_leak(fake, caplog):
     assert "wrong-secret-key" not in repr(cfg)
 
 
-def test_protected_old_record_left_alone(fake):
+def test_protected_old_record_left_alone(fake, caplog):
+    # Like ddns_2026v3: a protected record is skipped with a warning, nothing is written.
     fake.add("example.com", "home", "A", OLD_V4, protected=True)
-    rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
-                ip_lookup=fake_lookup({4: V4}))
+    with caplog.at_level(logging.WARNING):
+        rc = dd.run(make_cfg(fake, zone="example.com"), client=client_for(fake, []),
+                    ip_lookup=fake_lookup({4: V4}))
     assert rc == 0
-    assert fake.values("example.com", "home", "A") == sorted([OLD_V4, V4])
+    assert fake.writes() == []
+    assert fake.values("example.com", "home", "A") == [OLD_V4]
+    assert "protected" in caplog.text
 
 
 # --- public IP lookup -------------------------------------------------------------

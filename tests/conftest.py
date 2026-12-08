@@ -20,6 +20,7 @@ class FakeDreamHost:
         self.zones = {"example.com": []}
         self.tasks = {}
         self.requests = []  # (method, path)
+        self.bodies = []  # (method, json_body)
         self.task_polls_needed = 0
         self.final_task_status = "success"
         self.next_id = 100
@@ -35,10 +36,11 @@ class FakeDreamHost:
                       if r["name"] == name and r["type"] == rtype)
 
     def writes(self):
-        return [m for m, p in self.requests if m in ("POST", "DELETE")]
+        return [m for m, p in self.requests if m in ("POST", "PUT", "DELETE")]
 
     def handle(self, method, path, headers, body):
         self.requests.append((method, path))
+        self.bodies.append((method, body))
         if headers.get("Authorization") != f"Bearer {API_KEY}":
             return 401, {"code": "unauthorized", "message": "bad key"}
         url = urlparse(path)
@@ -71,6 +73,19 @@ class FakeDreamHost:
                     return 409, {"code": "dns_record_already_exists", "message": "exists"}
                 self.add(zone, rec["name"], rec["type"], ip)
             return 202, self._task()
+        if method == "PUT":
+            cur = (body or {}).get("currentRecord") or {}
+            new = (body or {}).get("newRecord") or {}
+            for r in records:
+                if (r["name"], r["type"], r["value"]) == (cur.get("name"), cur.get("type"),
+                                                         cur.get("value")):
+                    if r["isProtected"]:
+                        return 403, {"code": "dns_record_protected", "message": "protected"}
+                    ip = (new.get("fields") or {}).get("ip")
+                    r["value"] = ip
+                    r["fields"] = {"ip": ip}
+                    return 202, self._task()
+            return 404, {"code": "dns_record_not_found", "message": "not found"}
         if method == "DELETE":
             crit = body["record"]
             for r in records:
@@ -106,7 +121,7 @@ def fake():
             self.end_headers()
             self.wfile.write(data)
 
-        do_GET = do_POST = do_DELETE = _serve
+        do_GET = do_POST = do_PUT = do_DELETE = _serve
 
         def log_message(self, *args):
             pass

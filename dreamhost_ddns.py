@@ -8,8 +8,9 @@ Flow per record and address family:
   1. find the public IP (lookup service, then a fallback);
   2. list the record's current A (or AAAA) records in DreamHost;
   3. if one of them already has this IP, change nothing (no writes);
-  4. otherwise add the new record and wait for DreamHost's task, then remove the old one(s).
-     Adding first means the name always resolves to at least one address.
+  4. otherwise, if an old record exists, replace it with one PUT, or create it with POST if
+     there is none, and wait for DreamHost's task. Extra duplicate old records are then
+     removed with DELETE.
 
 Exit codes: 0 = ok (updated or already up to date), 1 = configuration error,
 2 = every record failed, 3 = some records failed.
@@ -274,7 +275,7 @@ class DreamHostClient:
         self._request_fn = requester
         self._sleep = sleep
         self._monotonic = monotonic
-        self.calls = {"GET": 0, "POST": 0, "DELETE": 0}
+        self.calls = {"GET": 0, "POST": 0, "PUT": 0, "DELETE": 0}
 
     def __repr__(self) -> str:
         return f"DreamHostClient(base_url={self.base_url!r})"
@@ -407,6 +408,22 @@ class DreamHostClient:
             raise
         self.wait_for_task(result, f"adding {rtype} {ip} for {name} in {zone}")
 
+    def update_record(self, zone: str, record: Dict[str, Any], new_ip: str) -> None:
+        """Replace an existing A/AAAA record's IP in one PUT.
+
+        ``currentRecord`` identifies the old record with name/type/value exactly as the list
+        returned them; ``newRecord`` keeps the same name and type with ``fields.ip`` = new IP.
+        """
+        body = {
+            "currentRecord": {"name": record.get("name"), "type": record.get("type"),
+                              "value": record.get("value")},
+            "newRecord": {"name": record.get("name"), "type": record.get("type"),
+                          "fields": {"ip": new_ip}},
+        }
+        result = self.request("PUT", self.zone_path(zone), json_body=body)
+        self.wait_for_task(result, f"updating {record.get('type')} {record.get('value')} "
+                                  f"to {new_ip}")
+
     def delete_record(self, zone: str, record: Dict[str, Any]) -> None:
         # Send name/type/value exactly as the list returned them (DreamHost: don't reconstruct).
         body = {"record": {"name": record.get("name"), "type": record.get("type"),
@@ -523,11 +540,23 @@ def update_one(client: DreamHostClient, fqdn: str, zone_opt: Optional[str], rtyp
         return False
 
     if not have_new:
-        if dry_run:
-            log.info("%s: [dry-run] would add %s", label, new_ip)
-        else:
-            client.add_record(zone, rel, rtype, new_ip)
-            log.info("%s: added %s", label, new_ip)
+        target = next((r for r in stale if not r.get("isProtected")), None)
+        if target is not None:
+            # One PUT replaces the old IP with the new one: never zero records, never two.
+            old_ip = _record_ip(target) or str(target.get("value"))
+            if dry_run:
+                log.info("%s: [dry-run] would update %s -> %s", label, old_ip, new_ip)
+            else:
+                client.update_record(zone, target, new_ip)
+                log.info("%s: updated %s -> %s", label, old_ip, new_ip)
+            stale = [r for r in stale if r is not target]
+        elif not stale:
+            # No record of this type at this name yet: create it.
+            if dry_run:
+                log.info("%s: [dry-run] would add %s", label, new_ip)
+            else:
+                client.add_record(zone, rel, rtype, new_ip)
+                log.info("%s: added %s", label, new_ip)
 
     for old in stale:
         old_ip = _record_ip(old) or str(old.get("value"))

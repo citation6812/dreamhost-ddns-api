@@ -8,7 +8,7 @@ in late November 2026, and legacy API keys stopped working. Older DreamHost DDNS
 legacy `dns-add_record` / `dns-remove_record` commands no longer work. This script does the same job against the new
 `/v1` API.
 
-It is **one Python file that uses only the standard library** (Python 3.9+), so you can drop `dreamhost_ddns.py` on a
+It is **one Python file that uses only the standard library** (Python 3.10+), so you can drop `dreamhost_ddns.py` on a
 machine and run it from cron. It can also be installed with `pip`, which adds a `dreamhost-ddns` command.
 
 > Unofficial. Not affiliated with or endorsed by DreamHost.
@@ -16,7 +16,7 @@ machine and run it from cron. It can also be installed with `pip`, which adds a 
 ## What you need
 
 A **new** DreamHost API key (legacy keys don't work). In the DreamHost panel go to *API Keys*, create a key and give the
-**DNS** scope **Full Access**. That grants `dns:read` (list records) and `dns:write` (add and remove records).
+**DNS** scope **Full Access**. That grants `dns:read` (list records) and `dns:write` (add, update and remove records).
 
 ## Install
 
@@ -96,8 +96,7 @@ Log lines look like:
 
 ```text
 2026-12-08 00:25:01 INFO home.example.com A: up to date (8.8.4.4)
-2026-12-08 00:30:02 INFO home.example.com A: added 8.8.4.4
-2026-12-08 00:33:10 INFO home.example.com A: removed old 1.1.1.1
+2026-12-08 00:30:02 INFO home.example.com A: updated 1.1.1.1 -> 8.8.4.4
 ```
 
 The API key is never logged.
@@ -112,11 +111,19 @@ For each record (and for AAAA too if `ipv6 = yes`):
    specific first, until DreamHost answers 200 instead of 404 "domain not found".
 3. **Compare.** If the current IP is already in the record and there are no other A records at that name, nothing is
    written.
-4. **Add, then remove.** Otherwise `POST /v1/dns/{zone}` with
-   `{"records":[{"name":"home","type":"A","fields":{"ip":"<new ip>"}}]}`, and the script waits for DreamHost's task
-   (`GET /v1/tasks/{taskId}`: first check after 30 s, then every 60 s). Only then are the old record(s) removed with
-   `DELETE /v1/dns/{zone}`, sending `name`, `type` and `value` exactly as the list returned them. Adding first means the
-   name always resolves. If a run stops between the two steps, the next run removes the leftover old record.
+4. **Update.** Otherwise, if an old A/AAAA record exists at that name, it is replaced in place with one
+   `PUT /v1/dns/{zone}`:
+
+   ```json
+   {"currentRecord": {"name": "home", "type": "A", "value": "<old ip, exactly as listed>"},
+    "newRecord":     {"name": "home", "type": "A", "fields": {"ip": "<new ip>"}}}
+   ```
+
+   If there is no record of that type yet, it is created with `POST /v1/dns/{zone}` and
+   `{"records":[{"name":"home","type":"A","fields":{"ip":"<new ip>"}}]}`. Either way the script waits for DreamHost's
+   task (`GET /v1/tasks/{taskId}`: first check after 30 s, then every 60 s). If several old records exist at the same
+   name, the extra ones are then removed with `DELETE /v1/dns/{zone}`, sending `name`, `type` and `value` exactly as the
+   list returned them.
 
 Writes carry an `Idempotency-Key` header (reused on retries). 429/500/502/503/504 are retried with backoff, honouring
 `Retry-After` up to 120 s. Records DreamHost marks as protected are never removed.
