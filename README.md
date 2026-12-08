@@ -170,6 +170,14 @@ For each record (and for AAAA too if `ipv6 = yes`):
 Writes carry an `Idempotency-Key` header (reused on retries). 429/500/502/503/504 are retried with backoff, honouring
 `Retry-After` up to 120 s. Records DreamHost marks as protected are never removed.
 
+## Releasing
+
+1. Set the new version in `pyproject.toml` (`version = "..."`) and in `dreamhost_ddns.py` (`__version__ = "..."`), and
+   add an entry to [CHANGELOG.md](CHANGELOG.md). Commit and push.
+2. Tag that commit `v` + the version, e.g. `git tag v0.1.0 && git push origin v0.1.0`.
+3. On GitHub, create a release from that tag and publish it. The `publish.yml` workflow builds the package, checks that
+   the tag matches the version, and uploads it to PyPI using trusted publishing (no PyPI token stored in GitHub).
+
 ## Development
 
 Written with AI assistance (Grok Bot); reviewed, tested against the live DreamHost API, and maintained by Christopher Ryman.
