@@ -701,6 +701,7 @@ def run(cfg: Config, *, dry_run: bool = False,
             raise ConfigError("zone is required when two or more records are configured.")
         fqdn = cfg.records[0]
         labels = fqdn.split(".")
+        probes = 0
         for candidate in [".".join(labels[i:]) for i in range(0, len(labels) - 1)]:
             try:
                 # Filtered by the name, as before, so the answer stays small.
@@ -708,12 +709,16 @@ def run(cfg: Config, *, dry_run: bool = False,
             except DreamHostError as exc:
                 if exc.status in (400, 404):
                     log.debug("%s is not a DreamHost DNS zone (HTTP %s)", candidate, exc.status)
+                    probes += 1
                     continue
                 log.error("%s", exc)
                 failed += len(ips) * len(cfg.records)
                 zone_records = None
                 break
             zone = candidate
+            if probes:
+                log.info("Tip: set zone = %s in the config to skip zone lookup and save API "
+                         "calls", zone)
             break
         else:
             log.error("No DreamHost DNS zone found for %s. Set zone in the config if the zone "

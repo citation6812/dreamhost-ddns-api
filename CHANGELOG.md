@@ -6,6 +6,8 @@
 - New `--changes`: like quiet, but also prints an INFO line when a record is added, updated or removed (including the
   "would ..." lines in a dry run). No "up to date" lines.
 - `-v`, `-q` and `--changes` are mutually exclusive. Default output and exit codes are unchanged.
+- Without `zone`, if finding the zone took more than one try, an INFO tip suggests setting `zone = <found zone>` to save
+  API calls. It is hidden by `-q` and `--changes`.
 
 ## 0.1.0 - 2026-12-08
 

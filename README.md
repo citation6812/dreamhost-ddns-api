@@ -155,7 +155,10 @@ For each record (and for AAAA too if `ipv6 = yes`):
 2. **List (once per run).** With `zone` set, one `GET /v1/dns/{zone}?type=A` (or `type=A,AAAA` if `ipv6 = yes`) lists
    the zone's A/AAAA records, and each configured name is matched locally. DreamHost's docs don't describe pagination
    for the DNS list, so one call gets everything. Without `zone` (single name only), each parent of the name is tried,
-   most specific first, until DreamHost answers 200 instead of 404 "domain not found".
+   most specific first, until DreamHost answers 200 instead of 404 "domain not found". Each failed try is an extra API
+   call, so if the zone lookup had to try more than once, the run logs an INFO tip:
+   `Tip: set zone = example.com in the config to skip zone lookup and save API calls`. Setting `zone` saves that call
+   on every run. The tip is hidden by `-q` and `--changes`.
 3. **Compare.** If the current IP is already in the record and there are no other A records at that name, nothing is
    written.
 4. **Update.** Otherwise, if an old A/AAAA record exists at that name, it is replaced in place with one

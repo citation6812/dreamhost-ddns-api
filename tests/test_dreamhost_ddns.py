@@ -613,3 +613,31 @@ def test_repeated_cli_runs_do_not_duplicate_output(fake, ip_server, tmp_path, ca
     capsys.readouterr()
     dd.main(["-c", cfg])
     assert len(capsys.readouterr().out.splitlines()) == 1
+
+
+def test_zone_probe_logs_tip_to_set_zone(fake, caplog):
+    with caplog.at_level(logging.INFO):
+        rc = dd.run(make_cfg(fake, records="host.example.com"), client=client_for(fake, []),
+                    ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert "Tip: set zone = example.com in the config to skip zone lookup" in caplog.text
+
+
+def test_zone_found_first_try_no_tip(fake, caplog):
+    with caplog.at_level(logging.INFO):
+        rc = dd.run(make_cfg(fake, records="example.com"), client=client_for(fake, []),
+                    ip_lookup=fake_lookup({4: V4}))
+    assert rc == 0
+    assert "Tip:" not in caplog.text
+
+
+@pytest.mark.parametrize("flag", ["-q", "--changes"])
+def test_zone_tip_hidden_by_quiet_and_changes(fake, ip_server, tmp_path, capsys, flag):
+    fake.add("example.com", "host", "A", V4)
+    cfg = cli_config(tmp_path, fake, ip_server, records="host.example.com", zone="")
+    text = open(cfg).read().replace("zone = \n", "")
+    open(cfg, "w").write(text)
+    assert dd.main(["-c", cfg]) == 0
+    assert "Tip: set zone = example.com" in capsys.readouterr().out
+    assert dd.main(["-c", cfg, flag]) == 0
+    assert capsys.readouterr().out == ""
